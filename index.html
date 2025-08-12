@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CSV → Aggregates → Cards (Chart Card per Aggregate)</title>
+
+<!-- Chart.js v4 -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<!-- PapaParse -->
+<script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+
+<style>
+  :root{
+    --bg:#0b0f14;--panel:#0f1622;--panel2:#0f1825;--ink:#e8eef7;
+    --muted:#94a3b8;--border:#1e293b;--accent:#22d3ee;
+    --radius:14px;--shadow:0 10px 28px rgba(0,0,0,.35);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,Segoe UI,Arial}
+  .wrap{max-width:1200px;margin:28px auto;padding:0 16px}
+  .bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+  input,button,select{
+    background:#0c1520;color:var(--ink);border:1px solid var(--border);border-radius:10px;padding:8px 10px
+  }
+  button{cursor:pointer}
+  .muted{color:var(--muted)}
+  .tag{background:#0d2433;border:1px solid #1e3a5f;padding:2px 8px;border-radius:999px}
+  .section{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:14px;margin:12px 0}
+  .grid{display:grid;gap:14px;grid-template-columns:1fr 1fr}
+  @media (max-width:1000px){.grid{grid-template-columns:1fr}}
+  /* CARD (aggregate) */
+  .card{background:var(--panel2);border:1px solid var(--border);border-radius:16px;display:flex;flex-direction:column;min-height:0}
+  .card-head{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-bottom:1px solid var(--border)}
+  .card-title{margin:0;font-size:15px}
+  .card-sub{font-size:12px;color:var(--muted)}
+  .card-controls{display:flex;gap:8px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid var(--border)}
+  .chart-cards{display:grid;grid-template-columns:1fr;gap:10px;padding:10px 14px}
+  .chart-card{border:1px solid var(--border);border-radius:12px;padding:8px;background:#0e1520}
+  .chart-head{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-bottom:6px}
+  .chart-box{height:260px}
+  .chart-box canvas{display:block;width:100% !important;height:100% !important}
+  .table-wrap{border-top:1px solid var(--border);padding:12px 14px}
+  table{width:100%;border-collapse:collapse;background:#0e1520}
+  th,td{border-bottom:1px solid var(--border);padding:6px 8px;white-space:nowrap}
+  th{position:sticky;top:0;background:#0f1a2a}
+  .card-foot{display:flex;gap:8px;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--border)}
+  .small{font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="section">
+    <h2 style="margin:2px 0 10px">CSV → Aggregates (Card UI)</h2>
+    <div class="bar">
+      <input id="file" type="file" accept=".csv,.txt" />
+      <button id="loadBtn">Load CSV</button>
+      <span id="meta" class="muted"></span>
+    </div>
+    <div class="bar" style="margin-top:8px">
+      <label>Delimiter:
+        <select id="delimiter">
+          <option value="auto">Auto</option>
+          <option value=",">Comma (,)</option>
+          <option value=";">Semicolon (;)</option>
+          <option value="\\t">Tab (\\t)</option>
+          <option value="|">Pipe (|)</option>
+        </select>
+      </label>
+      <label><input id="hasHeader" type="checkbox" checked /> First row has headers</label>
+      <button id="autoBtn">Auto Generate (No-AI)</button>
+      <span class="tag">Up to 10 aggregates</span>
+    </div>
+  </div>
+
+  <div class="section">
+    <h3 style="margin:2px 0 10px">Schema / Parser Info</h3>
+    <pre id="schema" class="muted" style="white-space:pre-wrap;margin:0"></pre>
+  </div>
+
+  <div class="section">
+    <h3 style="margin:2px 0 10px">Results</h3>
+    <div id="results" class="grid"></div>
+  </div>
+</div>
+
+<script>
+/* ===== utils ===== */
+const $ = s => document.querySelector(s);
+const stripBOM = s => (s && s.charCodeAt(0) === 0xFEFF) ? s.slice(1) : s;
+const isNum = v => { const n = Number(String(v).replace(/,/g,'')); return !Number.isNaN(n) && isFinite(n); };
+const nice = n => { if (n==null || isNaN(n)) return ''; const a=Math.abs(n);
+  if (a>=1e9) return (n/1e9).toFixed(1)+'B';
+  if (a>=1e6) return (n/1e6).toFixed(1)+'M';
+  if (a>=1e3) return (n/1e3).toFixed(1)+'K';
+  return String(Number((+n).toFixed(2)));
+};
+
+/* ===== state ===== */
+let ROWS=null, PROFILE=null, LAST_PARSE_META=null;
+
+/* ===== parsing with smart delimiter ===== */
+async function sniffText(file, bytes=256*1024){
+  const blob = await file.slice(0, bytes).text();
+  return stripBOM(blob || '');
+}
+function tryParsePreview(text, opt){
+  return Papa.parse(text, {
+    header: !!opt.header, preview: 25, skipEmptyLines: 'greedy',
+    delimiter: opt.delimiter ?? "", quoteChar: '"', escapeChar: '"'
+  });
+}
+function scorePreview(res){
+  const rows = res.data || [];
+  const lens = rows.map(r => Array.isArray(r) ? r.length : (typeof r==='object' ? Object.keys(r).length : 0));
+  const modal = lens.length ? mode(lens) : 0;
+  const err = (res.errors || []).length;
+  return { modalCols: modal, errors: err };
+}
+function mode(arr){ const m=new Map(); let best=0, v=0; for(const x of arr){const c=(m.get(x)||0)+1; m.set(x,c); if(c>best){best=c; v=x}} return v; }
+async function autoDetect(file, header=true){
+  const text = await sniffText(file);
+  const candidates = [",",";","\t","|"];
+  let best = { delimiter:",", score:{modalCols:0, errors:Infinity} };
+  for (const d of candidates){
+    const res = tryParsePreview(text, { delimiter:d, header });
+    const s = scorePreview(res);
+    const better = (s.modalCols > best.score.modalCols) || (s.modalCols===best.score.modalCols && s.errors < best.score.errors);
+    if (better) best = { delimiter:d, score:s };
+  }
+  return best;
+}
+async function parseCSV(file, delimiterChoice, header=true){
+  let delimiter = ",";
+  if (delimiterChoice === 'auto'){
+    const autod = await autoDetect(file, header);
+    delimiter = autod.delimiter;
+  } else {
+    delimiter = (delimiterChoice === '\\t') ? '\t' : delimiterChoice;
+  }
+  return new Promise((resolve,reject)=>{
+    Papa.parse(file, {
+      header, skipEmptyLines:'greedy', dynamicTyping:false,
+      delimiter, quoteChar:'"', escapeChar:'"',
+      transformHeader: h => stripBOM(String(h||'').trim()),
+      transform: v => typeof v === 'string' ? stripBOM(v) : v,
+      complete: r => { LAST_PARSE_META=r.meta; resolve({ data:r.data, meta:r.meta, errors:r.errors||[] }); },
+      error: err => reject(err)
+    });
+  });
+}
+
+/* ===== profiling ===== */
+function inferType(v){
+  if (v==null || v==='') return 'empty';
+  if (isNum(v)) return 'number';
+  const d = new Date(v); if (!Number.isNaN(+d)) return 'date';
+  return 'string';
+}
+function profile(rows){
+  const cols = Object.keys(rows[0]||{});
+  const sample = rows.slice(0, Math.min(500, rows.length));
+  const out = cols.map(name=>{
+    const vals = sample.map(r=>r[name]);
+    const counts = {number:0,date:0,string:0};
+    for (const v of vals){ const t=inferType(v); counts[t]=(counts[t]||0)+1; }
+    const type = Object.entries(counts).sort((a,b)=>b[1]-a[1])[0][0];
+    const uniq = new Set(vals.filter(x=>x!=null&&x!=='').map(String)).size;
+    const samples = vals.filter(x=>x!=null&&x!=='').slice(0,3).map(String);
+    return { name, type, unique: uniq, samples };
+  });
+  return { columns: out, rowCount: rows.length };
+}
+function renderProfile(p){
+  const lines = p.columns.map(c=>`${c.name} — ${c.type} · unique=${c.unique} · samples=[${c.samples.join(', ')}]`);
+  const meta = LAST_PARSE_META ? `\nmeta: delimiter="${LAST_PARSE_META.delimiter}" linebreak="${LAST_PARSE_META.linebreak}"` : '';
+  $('#schema').textContent = `rows=${p.rowCount}\n` + lines.join('\n') + meta;
+}
+
+/* ===== aggregates ===== */
+function groupAgg(rows, groupBy, metric, agg){
+  const m = new Map();
+  for (const r of rows){
+    const g = r[groupBy];
+    if (!m.has(g)) m.set(g, []);
+    if (agg==='count'){ m.get(g).push(1); }
+    else {
+      const v = Number(String(r[metric]).replace(/,/g,'')); // strip commas
+      if (isFinite(v)) m.get(g).push(v);
+    }
+  }
+  const out = [];
+  for (const [k, arr] of m){
+    if (!arr.length && agg!=='count') continue;
+    let val = 0;
+    if (agg==='sum') val = arr.reduce((a,b)=>a+b,0);
+    else if (agg==='avg') val = arr.reduce((a,b)=>a+b,0)/arr.length;
+    else if (agg==='min') val = Math.min(...arr);
+    else if (agg==='max') val = Math.max(...arr);
+    else if (agg==='count') val = arr.length;
+    else if (agg==='distinct_count') val = new Set(arr).size;
+    out.push([k, val]);
+  }
+  out.sort((a,b)=> (Number(b[1]||0) - Number(a[1]||0)));
+  return { header:[groupBy, `${agg}(${metric||'*'})`], rows: out };
+}
+
+/* ===== planner (up to 10) ===== */
+function planUpTo10(profile){
+  const cols = profile.columns;
+  const nums = cols.filter(c=>c.type==='number');
+  const dates = cols.filter(c=>c.type==='date');
+  const strs  = cols.filter(c=>c.type==='string').sort((a,b)=>a.unique-b.unique);
+  const pickMeasure = (i=0)=> nums.find(c=>/amount|price|qty|quantity|total|sales|revenue/i.test(c.name)) || nums[i] || null;
+  const jobs=[], charts=[];
+  if (dates.length && nums.length){
+    const m=pickMeasure(0); if (m){
+      jobs.push({ groupBy: dates[0].name, metric: m.name, agg:'sum' });
+      charts.push({ useJob: jobs.length-1, preferredType:'line', title:`${m.name} by ${dates[0].name}` });
+      const m2 = pickMeasure(1) || m;
+      jobs.push({ groupBy: dates[0].name, metric: m2.name, agg:'avg' });
+      charts.push({ useJob: jobs.length-1, preferredType:'line', title:`avg ${m2.name} by ${dates[0].name}` });
+    }
+  }
+  const dims = strs.filter(c=>c.unique>1).slice(0,3);
+  for (const d of dims){
+    const m = pickMeasure(0);
+    if (m){ jobs.push({ groupBy:d.name, metric:m.name, agg:'sum' }); charts.push({ useJob:jobs.length-1, preferredType:d.unique<=8?'pie':'bar', title:`${m.name} by ${d.name}` }); }
+    const mA = pickMeasure(1) || m;
+    if (mA){ jobs.push({ groupBy:d.name, metric:mA.name, agg:'avg' }); charts.push({ useJob:jobs.length-1, preferredType:'bar', title:`avg ${mA.name} by ${d.name}` }); }
+    jobs.push({ groupBy:d.name, metric:null, agg:'count' }); charts.push({ useJob:jobs.length-1, preferredType:d.unique<=8?'pie':'bar', title:`count by ${d.name}` });
+    if (jobs.length>=10) break;
+  }
+  if (jobs.length<10 && dims.length && nums.length){
+    const d0=dims[0], m0=pickMeasure(0);
+    if (d0 && m0){ jobs.push({ groupBy:d0.name, metric:m0.name, agg:'distinct_count' }); charts.push({ useJob:jobs.length-1, preferredType:'bar', title:`distinct_count ${m0.name} by ${d0.name}` }); }
+  }
+  return { jobs:jobs.slice(0,10), charts };
+}
+
+/* ===== chart rendering (per chart card) ===== */
+const chartRegistry = new WeakMap(); // canvas -> Chart
+function computeChartConfig(agg, typePref, topN){
+  let rows=[...agg.rows];
+  if (typeof topN==='number' && rows.length>topN){
+    const head=rows.slice(0,topN);
+    const other=rows.slice(topN).reduce((a,b)=>a+(+b[1]||0),0);
+    rows=other?[...head,['Other',other]]:head;
+  }
+  const labels=rows.map(r=>String(r[0]));
+  const data=rows.map(r=>Number(r[1])||0);
+  let type='bar', indexAxis='x';
+  if (typePref==='pie') type='pie';
+  else if (typePref==='line') type='line';
+  else if (typePref==='hbar'){ type='bar'; indexAxis='y'; }
+  else if (typePref==='auto'){ type = (labels.length<=8 ? 'pie' : 'bar'); }
+  const cfg={
+    type,
+    data:{ labels, datasets:[{ label: agg.header[1], data }] },
+    options:{
+      responsive:true, maintainAspectRatio:false, animation:false,
+      indexAxis,
+      plugins:{
+        legend:{ display: type!=='bar' || labels.length<=20 },
+        tooltip:{ callbacks:{ label: ctx => `${ctx.dataset.label}: ${nice(ctx.parsed.y ?? ctx.parsed)}` } }
+      },
+      scales: type==='pie'? {} : {
+        x:{ ticks:{ autoSkip:true, maxRotation:0 } },
+        y:{ beginAtZero:true, ticks:{ callback:v=>nice(v) } }
+      }
+    }
+  };
+  return cfg;
+}
+
+function renderChartCard(agg, chartsContainer, defaultType='auto', defaultTopN=20){
+  const c = document.createElement('div'); c.className='chart-card';
+
+  // header with controls
+  const head = document.createElement('div'); head.className='chart-head';
+  const left = document.createElement('div'); left.className='small muted';
+  left.textContent = `Chart for: ${agg.header[1]} by ${agg.header[0]}`;
+  const right = document.createElement('div'); right.style.display='flex'; right.style.gap='8px'; right.style.flexWrap='wrap';
+
+  const typeSel = document.createElement('select');
+  typeSel.innerHTML = `
+    <option value="auto">Auto</option>
+    <option value="bar">Bar</option>
+    <option value="hbar">Horizontal Bar</option>
+    <option value="line">Line</option>
+    <option value="pie">Pie</option>`;
+  typeSel.value = defaultType;
+
+  const topNInput = document.createElement('input');
+  topNInput.type='number'; topNInput.min='3'; topNInput.max='999'; topNInput.value=String(defaultTopN);
+  topNInput.title='Top-N groups for chart';
+
+  const redrawBtn = document.createElement('button'); redrawBtn.textContent='Redraw';
+
+  right.append(typeSel, topNInput, redrawBtn);
+  head.append(left, right);
+  c.appendChild(head);
+
+  // canvas
+  const box = document.createElement('div'); box.className='chart-box';
+  const canvas = document.createElement('canvas'); box.appendChild(canvas);
+  c.appendChild(box);
+  chartsContainer.appendChild(c);
+
+  // draw
+  function draw(){
+    if (chartRegistry.has(canvas)){ try{ chartRegistry.get(canvas).destroy(); }catch{} chartRegistry.delete(canvas); }
+    const cfg = computeChartConfig(agg, typeSel.value, Number(topNInput.value)||20);
+    const chart = new Chart(canvas.getContext('2d'), cfg);
+    chartRegistry.set(canvas, chart);
+  }
+  draw();
+  redrawBtn.onclick = draw;
+
+  // resize observer
+  const ro = new ResizeObserver(()=> { if(chartRegistry.has(canvas)) chartRegistry.get(canvas).resize(); });
+  ro.observe(box);
+  canvas.__ro = ro;
+
+  return c;
+}
+
+/* ===== tables ===== */
+function renderTable(agg, container, previewN=20){
+  container.innerHTML = '';
+  const table=document.createElement('table');
+  const thead=document.createElement('thead'), trh=document.createElement('tr');
+  agg.header.forEach(h=>{ const th=document.createElement('th'); th.textContent=h; trh.appendChild(th); }); thead.appendChild(trh);
+  table.appendChild(thead);
+  const tbody=document.createElement('tbody'); table.appendChild(tbody);
+  container.appendChild(table);
+
+  let showAll=false;
+  function fill(){
+    tbody.innerHTML='';
+    const rows = showAll ? agg.rows : agg.rows.slice(0, previewN);
+    rows.forEach(r=>{
+      const tr=document.createElement('tr');
+      const td0=document.createElement('td'); td0.textContent=String(r[0]);
+      const td1=document.createElement('td'); td1.textContent=nice(Number(r[1])||0);
+      tr.append(td0,td1); tbody.appendChild(tr);
+    });
+  }
+  fill();
+
+  const foot=document.createElement('div'); foot.className='card-foot';
+  const toggle=document.createElement('button'); toggle.textContent=`Show all (${agg.rows.length})`;
+  const dl=document.createElement('button'); dl.textContent='Download CSV';
+  toggle.onclick=()=>{ showAll=!showAll; fill(); toggle.textContent=showAll?'Collapse':`Show all (${agg.rows.length})`; };
+  dl.onclick=()=>{
+    const csv=[agg.header, ...agg.rows].map(r=>r.map(s=>{
+      const z=String(s??''); return /[",\n]/.test(z)?`"${z.replace(/"/g,'""')}"`:z;
+    }).join(',')).join('\n');
+    const blob=new Blob([csv],{type:'text/csv;charset=utf-8'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download=`${(agg.header[1]+' by '+agg.header[0]).replace(/\s+/g,'_')}.csv`; a.click(); URL.revokeObjectURL(a.href);
+  };
+  foot.append(toggle, dl);
+  container.appendChild(foot);
+}
+
+/* ===== UI glue ===== */
+$('#loadBtn').onclick = async ()=>{
+  const f=$('#file').files[0]; if(!f) return alert('Choose a CSV file first.');
+  $('#meta').textContent='Parsing…';
+  try{
+    const choice=$('#delimiter').value, header=$('#hasHeader').checked;
+    const {data, meta}=await parseCSV(f, choice, header);
+    if(!data.length) throw new Error('No rows detected (check delimiter/header).');
+    ROWS=data; PROFILE=profile(ROWS); renderProfile(PROFILE);
+    $('#meta').textContent=`Loaded ${PROFILE.rowCount} rows, ${PROFILE.columns.length} columns. (delimiter="${meta.delimiter}")`;
+    $('#results').innerHTML='';
+  }catch(e){
+    console.error(e); alert('Parse error: '+(e?.message||e)); $('#meta').textContent='Parse failed.';
+  }
+};
+
+$('#autoBtn').onclick = ()=>{
+  if(!ROWS) return alert('Load a CSV first.');
+  const {jobs, charts}=planUpTo10(PROFILE);
+  const grid=$('#results'); grid.innerHTML='';
+  const aggregates = jobs.map(j => groupAgg(ROWS, j.groupBy, j.metric, j.agg));
+
+  aggregates.forEach((agg, idx)=>{
+    const intent = charts.find(c=>c.useJob===idx) || {};
+    const title = intent.title || `${agg.header[1]} by ${agg.header[0]}`;
+
+    // Aggregate Card
+    const card=document.createElement('div'); card.className='card';
+
+    // Head
+    const head=document.createElement('div'); head.className='card-head';
+    const left=document.createElement('div');
+    const h=document.createElement('h4'); h.className='card-title'; h.textContent=title;
+    const sub=document.createElement('div'); sub.className='card-sub'; sub.textContent=`${agg.rows.length} groups · ${agg.header[1]}`;
+    left.append(h, sub); head.append(left);
+    card.appendChild(head);
+
+    // Card-level controls (add extra chart cards)
+    const controls=document.createElement('div'); controls.className='card-controls';
+    const addChartBtn=document.createElement('button'); addChartBtn.textContent='Add Chart Card';
+    const typeSel=document.createElement('select');
+    typeSel.innerHTML=`<option value="auto">Auto</option><option value="bar">Bar</option><option value="hbar">Horizontal Bar</option><option value="line">Line</option><option value="pie">Pie</option>`;
+    typeSel.value = intent.preferredType || 'auto';
+    const topNInput=document.createElement('input'); topNInput.type='number'; topNInput.min='3'; topNInput.max='999'; topNInput.value='20';
+    const addLabel=document.createElement('span'); addLabel.className='muted small'; addLabel.textContent='Type / Top-N for new chart';
+    controls.append(addLabel, typeSel, topNInput, addChartBtn);
+    card.appendChild(controls);
+
+    // Chart cards container
+    const chartsContainer=document.createElement('div'); chartsContainer.className='chart-cards';
+    card.appendChild(chartsContainer);
+
+    // Add default chart card
+    renderChartCard(agg, chartsContainer, intent.preferredType || 'auto', 20);
+
+    // Add more chart cards on demand
+    addChartBtn.onclick = ()=>{
+      const t = typeSel.value;
+      const n = Math.max(3, Math.min(999, Number(topNInput.value)||20));
+      renderChartCard(agg, chartsContainer, t, n);
+    };
+
+    // Table
+    const tableBox=document.createElement('div'); tableBox.className='table-wrap';
+    card.appendChild(tableBox);
+    renderTable(agg, tableBox, 20);
+
+    grid.appendChild(card);
+  });
+};
+</script>
+</body>
+</html>
